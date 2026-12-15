@@ -164,7 +164,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
+app.include_router(build_ai_router(engine))
 
 # ============================================================
 # DATA MODEL

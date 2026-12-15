@@ -6,10 +6,12 @@ Dipasang dari main.py lewat:
     app.include_router(build_ai_router(engine))
 
 Endpoint:
-    GET  /api/ai/{device_id}/status     status model
-    POST /api/ai/{device_id}/train      latih ulang Isolation Forest + LSTM
-    GET  /api/ai/{device_id}/anomalies  skor anomali pembacaan terbaru
-    GET  /api/ai/{device_id}/forecast   prediksi daya ke depan (LSTM)
+    GET  /api/ai/{device_id}/status          status model
+    POST /api/ai/{device_id}/train           latih ulang Isolation Forest + LSTM
+    POST /api/ai/{device_id}/train-daily     latih ulang LSTM harian (interval hari)
+    GET  /api/ai/{device_id}/anomalies       skor anomali pembacaan terbaru
+    GET  /api/ai/{device_id}/forecast        prediksi daya ke depan (LSTM detik)
+    GET  /api/ai/{device_id}/forecast-daily  prediksi energi harian & estimasi biaya (LSTM hari)
 
 Pengaturan lewat .env (semua opsional):
     AI_TRAIN_SINCE=2026-12-04T00:00:00+07:00   hanya latih dari data setelah waktu ini
@@ -17,14 +19,18 @@ Pengaturan lewat .env (semua opsional):
     AI_TRAIN_LIMIT=5000                       jumlah pembacaan terbaru untuk pelatihan
     AI_MODEL_DIR=models
     AI_MODEL_MAX_AGE_HOURS=24
+    AI_DAILY_TZ=Asia/Jakarta
+    AI_DAILY_CSV=train_180days_daily.csv
 """
 
+import csv
 import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import text
 
+import ai_daily
 import ai_models as ai
 
 
@@ -46,6 +52,18 @@ def build_ai_router(engine):
 
     train_limit = int(os.getenv("AI_TRAIN_LIMIT", "5000"))
     train_since = _parse_since(os.getenv("AI_TRAIN_SINCE"))
+    daily_tz = os.getenv("AI_DAILY_TZ", "Asia/Jakarta")
+
+    default_csv = os.path.join(os.path.dirname(__file__), "train_180days_daily.csv")
+    env_csv = os.getenv("AI_DAILY_CSV")
+    if env_csv:
+        daily_csv_path = (
+            env_csv
+            if os.path.isabs(env_csv)
+            else os.path.join(os.path.dirname(__file__), env_csv)
+        )
+    else:
+        daily_csv_path = default_csv
 
     # --------------------------------------------------------
     # HELPER
@@ -76,6 +94,84 @@ def build_ai_router(engine):
         rows = [dict(r) for r in rows]
         rows.reverse()
         return rows
+
+    def load_daily_csv(device_id):
+        """Muat dataset harian CSV untuk device_id jika tersedia sebagai fallback."""
+        if not daily_csv_path or not os.path.exists(daily_csv_path):
+            return []
+
+        rows = []
+        with open(daily_csv_path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                row_device = (row.get("device_id") or "").strip()
+                if row_device and row_device != device_id:
+                    continue
+                rows.append(
+                    {
+                        "date": row.get("date"),
+                        "total_energy_kwh": row.get("total_energy_kwh"),
+                    }
+                )
+        return rows
+
+    def _has_enough_daily_history(rows):
+        cleaned = ai_daily.clean_daily_rows(rows)
+        if len(cleaned) < ai_daily.MIN_DAYS_RAW:
+            return False
+        segs = ai_daily.daily_segments(cleaned)
+        if not segs or len(segs[-1]) < ai_daily.WINDOW_DAYS:
+            return False
+        total_windows = sum(
+            max(len(seg) - ai_daily.WINDOW_DAYS - ai_daily.HORIZON_DAYS + 1, 0)
+            for seg in segs
+        )
+        return total_windows >= ai_daily.MIN_WINDOWS_LSTM_DAILY
+
+    def load_daily_energy(device_id, apply_since=True):
+        """
+        Agregasi energi harian (kWh) dari tabel smartplug_measurements.
+        Jika data DB belum mencapai syarat minimum (74 hari & 60 hari berurutan
+        terakhir), gunakan dataset CSV harian untuk device_id jika tersedia.
+        """
+        since_clause = "AND time >= :since" if (apply_since and train_since is not None) else ""
+        sql = f"""
+            WITH ordered AS (
+                SELECT
+                    (time AT TIME ZONE :tz)::date AS day,
+                    energy,
+                    LAG(energy) OVER (ORDER BY time) AS prev_energy
+                FROM smartplug_measurements
+                WHERE device_id = :device_id
+                {since_clause}
+            )
+            SELECT
+                day AS date,
+                ROUND(COALESCE(SUM(
+                    CASE
+                        WHEN prev_energy IS NULL THEN 0
+                        WHEN energy >= prev_energy THEN energy - prev_energy
+                        ELSE energy
+                    END
+                ), 0)::numeric, 6) AS total_energy_kwh
+            FROM ordered
+            GROUP BY day
+            ORDER BY day ASC
+        """
+        params = {"device_id": device_id, "tz": daily_tz}
+        if apply_since and train_since is not None:
+            params["since"] = train_since
+
+        with engine.connect() as connection:
+            db_rows = [dict(r) for r in connection.execute(text(sql), params).mappings().all()]
+
+        if _has_enough_daily_history(db_rows):
+            return db_rows, "database"
+
+        csv_rows = load_daily_csv(device_id)
+        if _has_enough_daily_history(csv_rows):
+            return csv_rows, "csv"
+
+        return db_rows, "database"
 
     def run(work):
         """Terjemahkan error model menjadi respons HTTP yang jelas."""
@@ -130,11 +226,14 @@ def build_ai_router(engine):
         check_id(device_id)
 
         def work():
+            models = ai.model_status(device_id)
+            models["lstm_daily"] = ai_daily.model_status_daily(device_id)
             return {
                 "success": True,
                 "device_id": device_id,
                 "train_since": train_since.isoformat() if train_since else None,
-                "models": ai.model_status(device_id),
+                "models": models,
+                "tariffs": ai_daily.PLN_TARIFFS,
             }
 
         return run(work)
@@ -256,9 +355,73 @@ def build_ai_router(engine):
                     "model": bundle["meta"],
                     "stale": ai.is_stale(bundle),
                     "trained_now": trained_now,
+                    "tariffs": ai_daily.PLN_TARIFFS,
                 }
             )
 
+            return result
+
+        return run(work)
+
+    # --------------------------------------------------------
+    # PREDIKSI ENERGI HARIAN & KONVERSI BIAYA (LSTM HARIAN)
+    # --------------------------------------------------------
+
+    @router.post("/{device_id}/train-daily")
+    def train_daily(
+        device_id: str,
+        epochs: int = Query(80, ge=10, le=300),
+    ):
+        check_id(device_id)
+
+        def work():
+            daily_rows, data_source = load_daily_energy(device_id)
+            with ai.device_lock(device_id, "lstm_daily"):
+                bundle = ai_daily.fit_lstm_daily(device_id, daily_rows, epochs)
+
+            return {
+                "success": True,
+                "device_id": device_id,
+                "data_source": data_source,
+                "rows_loaded": len(daily_rows),
+                "lstm_daily": bundle["meta"],
+            }
+
+        return run(work)
+
+    @router.get("/{device_id}/forecast-daily")
+    def forecast_daily(
+        device_id: str,
+        days: int = Query(ai_daily.HORIZON_DAYS, ge=1, le=ai_daily.MAX_FORECAST_DAYS),
+        history_days: int = Query(30, ge=7, le=ai_daily.WINDOW_DAYS),
+    ):
+        check_id(device_id)
+
+        def work():
+            trained_now = False
+            daily_rows, data_source = load_daily_energy(device_id)
+
+            with ai.device_lock(device_id, "lstm_daily"):
+                bundle = ai_daily.get_lstm_daily(device_id)
+
+                if bundle is None:
+                    bundle = ai_daily.fit_lstm_daily(device_id, daily_rows)
+                    trained_now = True
+
+            result = ai_daily.forecast_lstm_daily(
+                bundle, daily_rows, days=days, history_days=history_days
+            )
+            result.update(
+                {
+                    "success": True,
+                    "device_id": device_id,
+                    "data_source": data_source,
+                    "model": bundle["meta"],
+                    "stale": ai_daily.is_stale(bundle),
+                    "trained_now": trained_now,
+                    "tariffs": ai_daily.PLN_TARIFFS,
+                }
+            )
             return result
 
         return run(work)
